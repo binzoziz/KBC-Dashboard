@@ -2,9 +2,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
-import subprocess
-import tempfile
 import unicodedata
 from collections import defaultdict
 from datetime import datetime
@@ -25,16 +22,23 @@ def norm(value: Any) -> str:
 
 MENU_MAP = {norm(item): {"item": item, "modal": modal, "jual": jual} for item, modal, jual in MENU}
 
+def _collapse(value: str) -> str:
+    """Drop repeated letters/digits so ESS BATUU and ES BATU compare equal."""
+    return re.sub(r"(.)\1+", r"\1", norm(value))
+
+
+COLLAPSED_MENU_MAP = {_collapse(item): norm(item) for item, _, _ in MENU}
+
 ORDER_NAME_MAP = {
     norm("VIP WEEKDAY NORMA"): "VIP WEEKDAY NORMAL",
     norm("HAPPY HOUR WEEKDA"): "HAPPY HOUR WEEKDAY",
+    norm("WEEKDAY 16.00 - 18"): "WEEKDAY 16.00 - 18.00",
     norm("VIP WEEKDAY 16.00 - 1"): "VIP WEEKDAY 16.00 - 18.00",
     norm("HAPPY HOUR WEEKEN"): "HAPPY HOUR WEEKEND",
     norm("VIP HAPPY HOUR WEEK"): "VIP HAPPY HOUR WEEKEND",
     norm("VIP WEEKEND NORMA"): "VIP WEEKEND NORMAL",
     norm("WEEKDAY NORMAL A"): "WEEKDAY NORMAL ALL DAY",
     norm("WEEKEND NORMAL A"): "WEEKEND NORMAL ALL DAY",
-    norm("WEEKDAY 16.00 - 18"): "WEEKDAY 16.00 - 18.00",
     norm("PAKET FRE 3 JAM"): "PAKET FREE 3 JAM",
     norm("HAPPY HOUR WEKEN"): "HAPPY HOUR WEEKEND",
     norm("30K"): "PROMO 30K",
@@ -113,14 +117,19 @@ def classify_item(raw: str, price: int) -> tuple[str | None, int | None, str]:
         return m["item"], m["modal"], "NAMA TERPOTONG"
     if n.startswith(norm("ROTI PANGGANG ST")) and price == 20000:
         return "ROTI PANGGANG STRAWBERRY", 6188, "NAMA DISTANDARKAN; VARIAN TIDAK TERBACA; HARGA HISTORIS DIPERTAHANKAN"
+    # Last resort: typos that only repeat a letter (ESS BATU, ESS BATUU -> ES BATU).
+    typo_match = COLLAPSED_MENU_MAP.get(_collapse(raw))
+    if typo_match:
+        m = MENU_MAP[typo_match]
+        status = "TYPO HURUF GANDA DINORMALISASI"
+        return m["item"], m["modal"], status if price == m["jual"] else f"{status}; HARGA HISTORIS BERBEDA"
     return None, None, "CEK MANUAL; BELUM ADA PEMETAAN"
 
 
 def source_from_name(name: str) -> str | None:
-    match = re.search(r"\bcom\s*([12])\b|\bcom([12])\b", name, re.I)
-    if not match:
-        return None
-    return "COM1" if (match.group(1) or match.group(2)) == "1" else "COM2"
+    # Underscores count as separators, so COM1_jan.pdf and table_com_2.pdf work.
+    match = re.search(r"(?<![a-z0-9])com[\s_-]*([12])(?![a-z0-9])", name, re.I)
+    return f"COM{match.group(1)}" if match else None
 
 
 def _get_id(words: list[dict[str, Any]], limit: float = 0.18) -> str | None:
@@ -199,50 +208,36 @@ def _parse_table_line(words: list[dict[str, Any]], width: float, source: str) ->
     }
 
 
-FNB_START = re.compile(r"^\s*(?P<invoice>\d{8,16})\s+(?P<date>20\d{2}/\d{2}/\d{2}|\d{2}/\d{2}/20\d{2})\s+(?P<time>\d{1,2}:\d{2}:\d{2})\s+(?P<rest>.+?)\s*$")
-FNB_TAIL = re.compile(r"^(?P<item>.+?)\s+(?P<modal>\d[\d,]*)\s+(?P<price>\d[\d,]*)\s+(?P<qty>\d+)(?:\s|$)")
+def _parse_fnb_line(words: list[dict[str, Any]], width: float, source: str) -> dict[str, Any] | None:
+    """Read one F&B line by column position; None means it is not a transaction line."""
+    words = sorted(words, key=lambda w: w["x0"])
+    invoice, raw_date, times = _get_id(words), _date(words), _times(words)
+    if not invoice or not raw_date:
+        return None
+    item = " ".join(w["text"] for w in words if .30 <= w["x0"] / width < .465).strip()
 
+    def number(lo: float, hi: float) -> int | None:
+        # Numeric columns are right-aligned, so match on the right edge.
+        return money("".join(w["text"] for w in words if lo <= w["x1"] / width < hi))
 
-def _read_layout_text(pdf_bytes: bytes) -> str:
-    exe = shutil.which("pdftotext")
-    if not exe:
-        raise RuntimeError("Poppler pdftotext belum terpasang. Install Poppler lalu jalankan ulang bot.")
-    path = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as file:
-            file.write(pdf_bytes)
-            path = file.name
-        completed = subprocess.run([exe, "-layout", path, "-"], capture_output=True, check=True, timeout=90)
-        return completed.stdout.decode("utf-8", "replace")
-    finally:
-        if path:
-            Path(path).unlink(missing_ok=True)
-
-
-def _parse_fnb_text(text: str, source: str) -> list[dict[str, Any]]:
-    rows = []
-    for line in text.splitlines():
-        match = FNB_START.match(line)
-        if not match:
-            continue
-        details = FNB_TAIL.match(match.group("rest"))
-        if not details:
-            continue
-        item = details.group("item").strip()
-        pdf_modal = money(details.group("modal"))  # intentionally ignored
-        price, qty = money(details.group("price")), int(details.group("qty"))
-        canonical, modal, status = classify_item(item, price)
-        rows.append({
-            "No Faktur": match.group("invoice"), "Tanggal": parse_date(match.group("date")),
-            "Jam": match.group("time"), "Nama PDF": item, "F&B": canonical or item,
-            "Modal": modal, "Jual": price, "Qty": qty, "Sub total": price * qty,
-            "Sumber": source, "Status Pemetaan": status, "_Modal PDF Diabaikan": pdf_modal,
-        })
-    return rows
+    price, qty, subtotal = number(.518, .588), number(.588, .63), number(.63, .707)
+    if not item or not times or price is None or qty is None or price * qty != subtotal:
+        raise ValueError(
+            f"Baris F&B pada faktur {invoice} ({item or 'nama item kosong'}) tidak terbaca utuh; "
+            "tidak ada data yang ditulis. Periksa layout PDF."
+        )
+    canonical, modal, status = classify_item(item, price)
+    # The PDF's own Modal column is intentionally ignored.
+    return {
+        "No Faktur": invoice, "Tanggal": parse_date(raw_date), "Jam": times[0],
+        "Nama PDF": item, "F&B": canonical or item, "Modal": modal, "Jual": price, "Qty": qty,
+        "Sub total": subtotal, "Sumber": source, "Status Pemetaan": status,
+    }
 
 
 def parse_pdf(pdf_bytes: bytes, filename: str, source: str) -> tuple[str, list[dict[str, Any]]]:
     table_rows: list[dict[str, Any]] = []
+    fnb_rows: list[dict[str, Any]] = []
     report_type = None
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         if len(pdf.pages) > 1000:
@@ -257,6 +252,10 @@ def parse_pdf(pdf_bytes: bytes, filename: str, source: str) -> tuple[str, list[d
                         table_rows.append(row)
             if "no faktur" in text.lower() and "modal" in text.lower():
                 report_type = "FNB"
+                for line in _lines(page):
+                    row = _parse_fnb_line(line, page.width, source)
+                    if row:
+                        fnb_rows.append(row)
     if report_type == "TABLE":
         if not table_rows:
             raise ValueError("Format laporan terdeteksi sebagai Table, tetapi tidak ada baris transaksi terbaca.")
@@ -265,7 +264,7 @@ def parse_pdf(pdf_bytes: bytes, filename: str, source: str) -> tuple[str, list[d
             raise ValueError("Nomor order yang sama terulang dalam PDF Table ini. File ditahan untuk pemeriksaan.")
         return "TABLE", table_rows
     if report_type == "FNB":
-        rows = _parse_fnb_text(_read_layout_text(pdf_bytes), source)
+        rows = fnb_rows
         if not rows:
             raise ValueError("Format laporan terdeteksi sebagai F&B, tetapi tidak ada baris transaksi terbaca.")
         unresolved = sorted({row["Nama PDF"] for row in rows if row["Modal"] is None})
@@ -291,7 +290,6 @@ def parse_pdf(pdf_bytes: bytes, filename: str, source: str) -> tuple[str, list[d
             invoice_indexes[invoice_key] += 1
             # Same source/invoice/sequence scheme as the prepared historical master.
             row["ID Unik"] = f"{source}-{row['No Faktur']}-{invoice_indexes[invoice_key]:02d}"
-            row.pop("_Modal PDF Diabaikan", None)
             clean.append(row)
         return "FNB", clean
     raise ValueError("Jenis PDF tidak dikenali. Kirim laporan Table atau F&B dari KBC.")
