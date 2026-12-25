@@ -6,6 +6,7 @@ Add/replace these files in the same GitHub folder:
 
 - `telegram_bot.py`
 - `kbc_processor.py`
+- `dedup.py` (also used by the Streamlit dashboard)
 - `menu.json`
 - `Dockerfile`
 - `requirements-bot.txt`
@@ -62,6 +63,12 @@ Save/deploy a new revision. On startup, the bot registers this URL with Telegram
 Send `/start`, then send a PDF or ZIP in the bot's private chat. Include `/com1` or `/com2` as the file caption, or include `COM1` / `COM2` in the filename. The caption is recommended because Cloud Run may scale down and lose in-memory source selection.
 
 The same parser and Google Sheets append logic are used. Existing `ID Unik` values continue to prevent duplicate rows when a file is resent.
+
+## 6. Cross-COM duplicates
+
+A Table PDF whose column layout belongs to the other COM is rejected, and so is any upload whose transactions are already recorded under the other COM. Nothing is written in either case.
+
+`/cekdobel` lists transactions recorded under both COMs without changing anything. `/hapusdobel <count>` archives the mislabelled copies in the `Arsip Dobel` tab, then deletes them. The count must match the latest scan.
 
 ## Billing note
 

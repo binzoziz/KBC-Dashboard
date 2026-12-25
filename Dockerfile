@@ -13,6 +13,6 @@ WORKDIR /app
 COPY requirements-bot.txt ./requirements-bot.txt
 RUN pip install --no-cache-dir -r requirements-bot.txt
 
-COPY telegram_bot.py kbc_processor.py menu.json ./
+COPY telegram_bot.py kbc_processor.py dedup.py menu.json ./
 
 CMD ["python", "telegram_bot.py"]

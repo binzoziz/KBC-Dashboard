@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from typing import Any
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone, timedelta
 
 import gspread
 from dotenv import load_dotenv
@@ -16,6 +17,7 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 import uvicorn
 
+from dedup import find_duplicates, fnb_copies, order_no, source_of, table_key
 from kbc_processor import parse_upload
 
 load_dotenv()
@@ -58,7 +60,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             "2. Bisa juga kirim /com1 atau /com2 sebelum file, lalu kirim PDF/ZIP.\n"
             "3. Bot mengenali otomatis laporan Table atau F&B, memetakan nama item, lalu append baris baru.\n"
             "4. Kirim ulang file aman: ID transaksi dipakai untuk melewati baris yang sudah masuk.\n"
-            "Perintah: /com1, /com2, /source, /myid, /help. Kirim laporan lewat chat pribadi dengan bot."
+            "5. File yang salah label COM ditahan, tidak ditulis.\n"
+            "6. /cekdobel memeriksa transaksi dobel antar COM. /hapusdobel menghapusnya setelah dikonfirmasi.\n"
+            "Perintah: /com1, /com2, /source, /cekdobel, /hapusdobel, /myid, /help. Kirim laporan lewat chat pribadi dengan bot."
         )
 
 
@@ -135,7 +139,50 @@ def _append_new(book: Any, title: str, required: list[str], rows: list[dict[str,
     return len(fresh), skipped
 
 
-def _write_to_sheets(data: dict[str, list[dict[str, Any]]]) -> dict[str, tuple[int, int]]:
+def _read_tab(book: Any, title: str) -> tuple[Any, list[str], list[list[Any]], list[dict[str, Any]]]:
+    """Baca satu tab dengan nilai asli. Baris data ke-i berada di baris sheet i + 2."""
+    try:
+        ws = book.worksheet(title)
+    except gspread.WorksheetNotFound:
+        raise RuntimeError(f"Tab Google Sheets '{title}' tidak ditemukan. Periksa nilai TABLE_WORKSHEET/FNB_WORKSHEET.")
+    values = ws.get_all_values(value_render_option="UNFORMATTED_VALUE")
+    if not values:
+        return ws, [], [], []
+    headers = [str(h).strip() for h in values[0]]
+    return ws, headers, values[1:], [dict(zip(headers, row)) for row in values[1:]]
+
+
+def _tab_names() -> tuple[str, str]:
+    return os.getenv("TABLE_WORKSHEET", "Billiard Master"), os.getenv("FNB_WORKSHEET", "F&B Master")
+
+
+def _check_labels(book: Any, data: dict[str, list[dict[str, Any]]]) -> None:
+    """Tahan upload bila isinya sudah tercatat atas nama COM lain. Dipanggil sebelum menulis apa pun."""
+    existing = _read_tab(book, _tab_names()[0])[3]
+    table = existing + data["TABLE"]
+    keys = {source: {table_key(r) for r in table if source_of(r) == source} - {None} for source in ("COM1", "COM2")}
+    orders = {source: {order_no(r.get("No Order")) for r in table if source_of(r) == source} for source in ("COM1", "COM2")}
+    for source, other in (("COM1", "COM2"), ("COM2", "COM1")):
+        same = [r for r in data["TABLE"] if r["Sumber"] == source and table_key(r) in keys[other]]
+        # Baris yang ID-nya sudah ada tidak akan ditulis lagi, jadi kirim ulang file lama tetap aman.
+        known = {str(r.get("ID Unik", "")).strip() for r in existing}
+        same = [r for r in same if r["ID Unik"] not in known]
+        if same:
+            raise ValueError(
+                f"{len(same)} transaksi di laporan {source} sudah tercatat sebagai {other} (contoh: order {same[0]['No Order']}). "
+                f"Tidak ada data yang ditulis. Periksa apakah file ini sebenarnya milik {other}. "
+                f"Kalau label {source} sudah benar, berarti catatan {other} di sheet yang salah dan perlu dihapus dulu."
+            )
+        invoices = {order_no(r["No Faktur"]) for r in data["FNB"] if r["Sumber"] == source}
+        wrong = {i for i in invoices if i in orders[other] and i not in orders[source]}
+        if len(wrong) > len(invoices) / 2:
+            raise ValueError(
+                f"Laporan F&B dikirim sebagai {source}, tetapi {len(wrong)} dari {len(invoices)} fakturnya milik {other}. "
+                f"Tidak ada data yang ditulis. Kirim ulang dengan caption /{other.lower()}."
+            )
+
+
+def _open_book() -> Any:
     credential_file = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "service_account.json")
     spreadsheet_id = os.getenv("GOOGLE_SHEET_ID", "").strip()
     if not spreadsheet_id:
@@ -150,13 +197,125 @@ def _write_to_sheets(data: dict[str, list[dict[str, Any]]]) -> dict[str, tuple[i
         if not Path(credential_file).is_file():
             raise RuntimeError(f"File service account tidak ditemukan: {credential_file}")
         client = gspread.service_account(filename=credential_file)
-    book = client.open_by_key(spreadsheet_id)
-    table_name = os.getenv("TABLE_WORKSHEET", "Billiard Master")
-    fnb_name = os.getenv("FNB_WORKSHEET", "F&B Master")
+    return client.open_by_key(spreadsheet_id)
+
+
+def _write_to_sheets(data: dict[str, list[dict[str, Any]]]) -> dict[str, tuple[int, int]]:
+    book = _open_book()
+    table_name, fnb_name = _tab_names()
+    _check_labels(book, data)
     return {
         "TABLE": _append_new(book, table_name, TABLE_COLUMNS, data["TABLE"]),
         "FNB": _append_new(book, fnb_name, FNB_COLUMNS, data["FNB"]),
     }
+
+
+ARCHIVE_TAB = "Arsip Dobel"
+
+
+def _scan_duplicates(book: Any) -> dict[str, Any]:
+    table_name, fnb_name = _tab_names()
+    table, fnb = _read_tab(book, table_name), _read_tab(book, fnb_name)
+    rows = table[3]
+    found = find_duplicates(rows)
+    sure = sorted({copy: original for copy, original, certain in found if certain}.items())
+    ids = lambda i: str(rows[i]["ID Unik"]).strip()
+    drop, keep = fnb_copies(fnb[3], [(ids(c), ids(o)) for c, o in sure])
+    return {
+        "table": table, "fnb": fnb, "table_rows": [c for c, _ in sure], "fnb_rows": drop, "fnb_kept": len(keep),
+        "unsure": [ids(c) for c, _, certain in found if not certain],
+        "value": sum(float(rows[c]["Total"]) for c, _ in sure if isinstance(rows[c]["Total"], (int, float))),
+        "by_source": {s: sum(source_of(rows[c]) == s for c, _ in sure) for s in ("COM1", "COM2")},
+    }
+
+
+def _delete_rows(book: Any, targets: list[tuple[Any, list[int]]]) -> None:
+    """Hapus baris (indeks data) dari bawah ke atas dalam satu permintaan, jadi semua berhasil atau tidak sama sekali."""
+    requests = []
+    for ws, indexes in targets:
+        blocks: list[list[int]] = []
+        for i in sorted(indexes):
+            if blocks and i == blocks[-1][1]:
+                blocks[-1][1] = i + 1
+            else:
+                blocks.append([i, i + 1])
+        for start, end in reversed(blocks):
+            requests.append({"deleteDimension": {"range": {"sheetId": ws.id, "dimension": "ROWS", "startIndex": start + 1, "endIndex": end + 1}}})
+    book.batch_update({"requests": requests})
+
+
+def _remove_duplicates(expected: int) -> dict[str, Any]:
+    book = _open_book()
+    scan = _scan_duplicates(book)
+    if len(scan["table_rows"]) != expected:
+        return scan | {"done": False}
+    stamp = datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d %H:%M")
+    archive = []
+    for key, picked in (("table", scan["table_rows"]), ("fnb", scan["fnb_rows"])):
+        ws, _, values, _ = scan[key]
+        archive.extend([stamp, ws.title, i + 2, *values[i]] for i in picked)
+    try:
+        store = book.worksheet(ARCHIVE_TAB)
+    except gspread.WorksheetNotFound:
+        store = book.add_worksheet(ARCHIVE_TAB, rows=1, cols=16)
+        store.update(range_name="A1:C1", values=[["Waktu Hapus", "Tab Asal", "Baris Asal"]], value_input_option="RAW")
+    # Arsip dulu. Kalau langkah ini gagal, tidak ada baris yang terhapus.
+    for offset in range(0, len(archive), 500):
+        store.append_rows(archive[offset:offset + 500], value_input_option="RAW", insert_data_option="INSERT_ROWS", table_range="A1")
+    _delete_rows(book, [(scan["table"][0], scan["table_rows"]), (scan["fnb"][0], scan["fnb_rows"])])
+    return scan | {"done": True}
+
+
+def _scan_text(scan: dict[str, Any]) -> str:
+    n = len(scan["table_rows"])
+    lines = [f"Ditemukan {n:,} transaksi dobel senilai Rp{scan['value']:,.0f}.".replace(",", ".")] if n else ["Tidak ada transaksi dobel yang bisa dihapus otomatis."]
+    if n:
+        lines.append(f"Salinan salah label: {scan['by_source']['COM1']} di COM1, {scan['by_source']['COM2']} di COM2.")
+        lines.append(f"Rincian F&B yang ikut dihapus: {len(scan['fnb_rows'])} baris.")
+    if scan["fnb_kept"]:
+        lines.append(f"{scan['fnb_kept']} baris F&B dipertahankan karena itu satu-satunya rincian. Labelnya perlu dicek manual.")
+    if scan["unsure"]:
+        lines.append(f"{len(scan['unsure'])} dobel lain perlu dicek manual: " + ", ".join(scan["unsure"][:10]))
+    return "\n".join(lines)
+
+
+async def check_duplicates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    if not is_authorized(update):
+        await message.reply_text("Akun ini belum diizinkan.")
+        return
+    try:
+        scan = await asyncio.to_thread(lambda: _scan_duplicates(_open_book()))
+        text = _scan_text(scan)
+        if scan["table_rows"]:
+            text += f"\n\nBelum ada yang dihapus. Untuk menghapus, kirim:\n/hapusdobel {len(scan['table_rows'])}"
+        await message.reply_text(text)
+    except Exception as exc:
+        log.exception("Gagal memeriksa dobel")
+        await message.reply_text(f"Pemeriksaan gagal, tidak ada yang diubah.\nAlasan: {exc}")
+
+
+async def remove_duplicates(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message:
+        return
+    if not is_authorized(update):
+        await message.reply_text("Akun ini belum diizinkan.")
+        return
+    if len(context.args or []) != 1 or not context.args[0].isdigit() or int(context.args[0]) < 1:
+        await message.reply_text("Kirim /cekdobel dulu, lalu /hapusdobel diikuti jumlah yang ditampilkan.")
+        return
+    try:
+        result = await asyncio.to_thread(_remove_duplicates, int(context.args[0]))
+        if result["done"]:
+            await message.reply_text(f"Selesai dihapus.\n{_scan_text(result)}\nSalinannya tersimpan di tab '{ARCHIVE_TAB}'.")
+        else:
+            await message.reply_text(f"Jumlahnya tidak cocok, jadi tidak ada yang dihapus.\n{_scan_text(result)}\nKirim /cekdobel lagi.")
+    except Exception as exc:
+        log.exception("Gagal menghapus dobel")
+        await message.reply_text(f"Penghapusan berhenti. Kirim /cekdobel untuk melihat keadaan terakhir.\nAlasan: {exc}")
 
 
 async def receive_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -208,6 +367,8 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("com1", select_source))
     app.add_handler(CommandHandler("com2", select_source))
     app.add_handler(CommandHandler("source", current_source))
+    app.add_handler(CommandHandler("cekdobel", check_duplicates))
+    app.add_handler(CommandHandler("hapusdobel", remove_duplicates))
     app.add_handler(MessageHandler(filters.Document.ALL, receive_document))
     return app
 

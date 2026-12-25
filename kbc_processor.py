@@ -174,6 +174,20 @@ def _amounts(words: list[dict[str, Any]], width: float, bands: list[tuple[float,
     return [money("".join(bucket)) for bucket in bins]
 
 
+def _layout_source(lines: list[list[dict[str, Any]]], width: float) -> list[str]:
+    """Tebak COM dari letak kolom Order: COM1 mulai di kiri (.375), COM2 di kanan (.525)."""
+    votes = []
+    for words in lines:
+        if not _get_id(words) or not _date(words) or len(_times(words)) < 3:
+            continue
+        xs = [w["x0"] / width for w in words if re.search(r"[A-Za-z]", w["text"])]
+        if any(.375 <= x < .47 for x in xs):
+            votes.append("COM1")
+        elif any(.525 <= x < .545 for x in xs):
+            votes.append("COM2")
+    return votes
+
+
 def _parse_table_line(words: list[dict[str, Any]], width: float, source: str) -> dict[str, Any] | None:
     words = sorted(words, key=lambda w: w["x0"])
     order_id, raw_date, times = _get_id(words), _date(words), _times(words)
@@ -242,6 +256,7 @@ def parse_pdf(pdf_bytes: bytes, filename: str, source: str) -> tuple[str, list[d
     table_rows: list[dict[str, Any]] = []
     fnb_rows: list[dict[str, Any]] = []
     report_type = None
+    votes: list[str] = []
     with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         if len(pdf.pages) > 1000:
             raise ValueError("PDF terlalu panjang untuk diproses dalam satu upload.")
@@ -249,7 +264,9 @@ def parse_pdf(pdf_bytes: bytes, filename: str, source: str) -> tuple[str, list[d
             text = page.extract_text() or ""
             if "no order" in text.lower() and "mulai" in text.lower() and "selesai" in text.lower():
                 report_type = "TABLE"
-                for line in _lines(page):
+                lines = _lines(page)
+                votes.extend(_layout_source(lines, page.width))
+                for line in lines:
                     row = _parse_table_line(line, page.width, source)
                     if row:
                         table_rows.append(row)
@@ -262,6 +279,12 @@ def parse_pdf(pdf_bytes: bytes, filename: str, source: str) -> tuple[str, list[d
     if report_type == "TABLE":
         if not table_rows:
             raise ValueError("Format laporan terdeteksi sebagai Table, tetapi tidak ada baris transaksi terbaca.")
+        other = "COM2" if source == "COM1" else "COM1"
+        if votes.count(other) > len(votes) / 2:
+            raise ValueError(
+                f"{Path(filename).name} dikirim sebagai {source}, tetapi susunan kolomnya milik {other}. "
+                f"Tidak ada data yang ditulis. Kirim ulang dengan caption /{other.lower()}, dan pastikan nama file tidak memuat {source}."
+            )
         ids = [row["ID Unik"] for row in table_rows]
         if len(ids) != len(set(ids)):
             raise ValueError("Nomor order yang sama terulang dalam PDF Table ini. File ditahan untuk pemeriksaan.")

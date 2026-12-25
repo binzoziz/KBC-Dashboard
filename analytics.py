@@ -2,6 +2,7 @@
 import re
 from datetime import datetime, time, timedelta
 import pandas as pd
+from dedup import find_duplicates, fnb_copies
 
 HOURS = list(range(12, 24)) + [0, 1, 2]
 
@@ -64,6 +65,24 @@ def prepare(raw, kind='table'):
         d['F&B'] = d['F&B'].fillna('TANPA NAMA').astype(str).str.strip().str.upper()
         d['Revenue'] = d['Sub total']; d['Cost'] = d['Modal']*d['Qty']; d['Profit'] = d['Revenue']-d['Cost']
     return d, issues
+
+def split_cross_com_duplicates(d):
+    """Pisahkan salinan transaksi yang tercatat di dua COM. Kembalikan (bersih, dobel)."""
+    if not {'ID Unik','No Order','Sumber'} <= set(d.columns): return d, d.iloc[0:0]
+    rows = d[['No Order','Sumber','Order','Total']].assign(Tanggal=d['Date'], Mulai=d['Start']).to_dict('records')
+    pairs = find_duplicates(rows)
+    ids = d['ID Unik'].astype(str).str.strip().tolist()
+    mask = pd.Series(False, index=range(len(d)))
+    mask.loc[[c for c,_,_ in pairs]] = True
+    dup = d[mask.to_numpy()].copy()
+    dup['ID Asli'] = dup['ID Unik'].astype(str).str.strip().map({ids[c]: ids[o] for c,o,_ in pairs})
+    return d[~mask.to_numpy()].copy(), dup
+
+def drop_fnb_of(f, dup):
+    """Buang rincian F&B salinan, kecuali bila itu satu-satunya rincian yang ada."""
+    if dup.empty or not {'No Faktur','Sumber'} <= set(f.columns): return f
+    drop, _ = fnb_copies(f[['No Faktur','Sumber']].to_dict('records'), list(zip(dup['ID Unik'].astype(str).str.strip(), dup['ID Asli'])))
+    return f.drop(f.index[drop])
 
 def occupancy(sessions, start, end):
     """Intersect all sessions with calendar-hour windows; merge overlapping sessions per table."""

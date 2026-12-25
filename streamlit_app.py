@@ -5,7 +5,7 @@ import streamlit as st
 import gspread
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from analytics import prepare, occupancy, performance, daily, HOURS
+from analytics import prepare, occupancy, performance, daily, split_cross_com_duplicates, drop_fnb_of, HOURS
 
 st.set_page_config(page_title='KBC Business Dashboard',page_icon='🎱',layout='wide')
 LEGACY_TABLE_URL='https://docs.google.com/spreadsheets/d/e/2PACX-1vQ28wjkKC-KhZ30fEb5TWzPwTRvgYdGu5vPBfplbcdTBDoEe7XQueCTo_XrSyhMf7h-uQk37gKmDrpd/pub?output=xlsx'
@@ -57,8 +57,9 @@ if st.sidebar.button('↻ Refresh Data',width='stretch'):
 try:
     with st.spinner('Mengambil data Google Sheets…'):
         raw=load_data(); d,health=prepare(raw)
+        d,dup=split_cross_com_duplicates(d); health['Dobel COM1/COM2 (dibuang)']=len(dup)
         try:
-            raw_f=load_data_fnb(); f,fh=prepare(raw_f,'fnb'); f_error=None
+            raw_f=load_data_fnb(); f,fh=prepare(raw_f,'fnb'); f=drop_fnb_of(f,dup); f_error=None
         except Exception as e:
             f=pd.DataFrame(columns=['Date','F&B','Revenue','Cost','Profit','Qty']); fh={}; f_error=str(e)
 except Exception as e:
@@ -89,6 +90,8 @@ s=base[base['Date'].between(start,end)].copy(); fs=f[f['Date'].between(start,end
 occ_sessions=base[base['Start'].lt(end+pd.Timedelta(days=1)) & base['End'].gt(start)][['Start','End','Table Number']]
 with st.spinner('Menghitung pemakaian meja…'):occ=cached_occupancy(occ_sessions,start,end)
 ndays=(end-start).days+1
+dup_s=dup[dup['Date'].between(start,end)]
+if len(dup_s):st.warning(f"{len(dup_s)} transaksi tercatat di COM1 dan COM2 sekaligus; salinannya tidak dihitung ({rp(dup_s['Total'].sum())}). Kirim /cekdobel ke bot impor untuk memeriksanya.")
 trend=daily(s,start,end)
 tabs=st.tabs(['Ringkasan','Meja & Jam Ramai','Order / Paket','Member / Tamu','F&B & Barang','Detail Data'])
 with tabs[0]:
