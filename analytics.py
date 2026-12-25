@@ -57,7 +57,8 @@ def prepare(raw, kind='table'):
         d['Order'] = d['Order'].replace('', 'TANPA ORDER')
         d['Start'] = pd.to_datetime([dt + clock(v) if clock(v) is not None else pd.NaT for dt,v in zip(d['Date'], d['Mulai'])])
         d['End'] = pd.to_datetime([dt + clock(v) if clock(v) is not None else pd.NaT for dt,v in zip(d['Date'], d['Selesai'])])
-        cross = d['End'] < d['Start']; d.loc[cross,'End'] += pd.Timedelta(days=1)
+        # Tanggal di laporan KBC adalah tanggal sesi selesai, jadi sesi lewat tengah malam mulai sehari sebelumnya.
+        cross = d['End'] < d['Start']; d.loc[cross,'Start'] -= pd.Timedelta(days=1)
         d['Jam'] = (d['End']-d['Start']).dt.total_seconds()/3600
         issues['Waktu tidak valid / durasi nol'] = int((d['Jam'].isna() | d['Jam'].le(0)).sum())
         issues['Nomor meja di luar 1–15'] = int((~d['Table Number'].between(1,15)).sum())
