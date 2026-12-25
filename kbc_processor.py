@@ -221,6 +221,9 @@ def _parse_fnb_line(words: list[dict[str, Any]], width: float, source: str) -> d
         return money("".join(w["text"] for w in words if lo <= w["x1"] / width < hi))
 
     price, qty, subtotal = number(.518, .588), number(.588, .63), number(.63, .707)
+    if subtotal is None:
+        # KBC occasionally leaves Sub total blank; check against Total instead.
+        subtotal = number(.85, .91)
     if not item or not times or price is None or qty is None or price * qty != subtotal:
         raise ValueError(
             f"Baris F&B pada faktur {invoice} ({item or 'nama item kosong'}) tidak terbaca utuh; "
