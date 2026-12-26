@@ -47,6 +47,27 @@ ORDER_NAME_MAP = {
 }
 
 
+# Nama meja di program kasir diganti pada 8 Januari 2026. Order sebelum batas ini masih
+# memakai nomor lama; sejak order batas, nomor di PDF sudah sama dengan nomor meja fisik.
+# Batas: (tanggal order, nomor urut order pertama yang memakai nama baru).
+OLD_TABLE_NUMBERS = {
+    "COM1": (("20260108", 1253), {7: 10, 8: 11, 9: 14, 10: 13, 11: 15}),
+    "COM2": (("20260108", 401), {1: 7, 2: 9, 3: 8, 4: 12}),
+}
+
+
+def physical_table_name(name: str, order_id: str, source: str) -> str:
+    """Ubah nomor meja lama ke nomor meja fisik; nama lain dibiarkan apa adanya."""
+    match = re.fullmatch(r"TABLE0*(\d+)", norm(name))
+    if not match:
+        return name
+    first_new_order, numbers = OLD_TABLE_NUMBERS[source]
+    if (order_id[:8], int(order_id[8:] or 0)) >= first_new_order:
+        return name
+    number = int(match.group(1))
+    return f"Table {numbers[number]}" if number in numbers else name
+
+
 def normalize_order_name(value: str) -> str:
     """Standardize known KBC package names while preserving other labels as-is."""
     return ORDER_NAME_MAP.get(norm(value), value)
@@ -214,6 +235,7 @@ def _parse_table_line(words: list[dict[str, Any]], width: float, source: str) ->
     table_name = " ".join(cells["table"]).strip()
     if source == "COM2" and norm(table_name) == "TABLEVIP":
         table_name = "Table 7"
+    table_name = physical_table_name(table_name, order_id, source)
     return {
         "ID Unik": f"{source}-{order_id}", "No Order": order_id, "Tanggal": parse_date(raw_date),
         "Table Number": table_name, "Tamu": " ".join(cells["guest"]).strip(), "Order": normalize_order_name(" ".join(cells["order"]).strip()),
@@ -235,8 +257,8 @@ def _parse_fnb_line(words: list[dict[str, Any]], width: float, source: str) -> d
         return money("".join(w["text"] for w in words if lo <= w["x1"] / width < hi))
 
     price, qty, subtotal = number(.518, .588), number(.588, .63), number(.63, .707)
-    if subtotal is None:
-        # KBC occasionally leaves Sub total blank; check against Total instead.
+    if price is not None and qty is not None and price * qty != subtotal:
+        # KBC occasionally leaves Sub total blank or stale after a qty edit; check against Total instead.
         subtotal = number(.85, .91)
     if not item or not times or price is None or qty is None or price * qty != subtotal:
         raise ValueError(
@@ -276,6 +298,8 @@ def parse_pdf(pdf_bytes: bytes, filename: str, source: str) -> tuple[str, list[d
                     row = _parse_fnb_line(line, page.width, source)
                     if row:
                         fnb_rows.append(row)
+            # Lepas isi halaman; laporan ratusan halaman bisa menghabiskan memori Cloud Run.
+            page.close()
     if report_type == "TABLE":
         if not table_rows:
             raise ValueError("Format laporan terdeteksi sebagai Table, tetapi tidak ada baris transaksi terbaca.")
